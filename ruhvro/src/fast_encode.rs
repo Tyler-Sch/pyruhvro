@@ -5,16 +5,23 @@
 //!
 //! Same supported subset as the decoder: primitives, logical types, enum,
 //! nested record, 2-variant null unions, N-variant sparse unions.
+//!
+//! The per-row writers trust the Arrow data: they never look at the null
+//! buffer of a non-nullable Avro type. [`check_record_nulls`] runs first and
+//! rejects any null the writers would otherwise turn into a default value
+//! (issue #18). See the "Null validation" section.
 
 use crate::fast_decode;
 use anyhow::{anyhow, bail, Result};
-use apache_avro::schema::{EnumSchema, RecordSchema, UnionSchema};
+use apache_avro::schema::{EnumSchema, RecordSchema, SchemaKind, UnionSchema};
 use apache_avro::Schema as AvroSchema;
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, GenericBinaryArray,
     GenericBinaryBuilder, Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, UnionArray,
 };
+use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::datatypes::DataType;
 use std::collections::HashMap;
 
 /// Same subset as [`fast_decode::is_supported`] — schemas must match shapes on
@@ -24,9 +31,13 @@ pub fn is_supported(schema: &AvroSchema) -> bool {
 }
 
 /// Per-chunk fast serialize. Caller must have verified [`is_supported`].
+///
+/// `row_offset` is the index of this chunk's first row within the whole
+/// `RecordBatch`; it is only used to report the failing row in errors.
 pub fn serialize_chunk(
     schema: &AvroSchema,
     struct_arry: &ArrayRef,
+    row_offset: usize,
 ) -> Result<GenericBinaryArray<i32>> {
     let sa = struct_arry
         .as_any()
@@ -36,7 +47,17 @@ pub fn serialize_chunk(
         AvroSchema::Record(rs) => rs,
         _ => bail!("fast_encode: top-level schema must be a Record"),
     };
+    // Build first: it reports missing columns and type mismatches, which the
+    // null check below then doesn't have to handle.
     let encoder = build_record_encoder(rs, sa)?;
+    if let Err(v) = check_record_nulls(rs, sa, None, "") {
+        bail!(
+            "row {}: null value for non-nullable Avro field '{}' (make it nullable in the \
+             Avro schema, e.g. [\"null\", ...], or fill the nulls before serializing)",
+            row_offset + v.index,
+            v.path
+        );
+    }
     let n = sa.len();
 
     // Rough capacity hint: assume ~32 bytes per record on average. Both
@@ -377,6 +398,240 @@ fn split_null_union(u: &UnionSchema) -> Option<(&AvroSchema, bool)> {
         (AvroSchema::Null, other) => Some((other, true)),
         (other, AvroSchema::Null) => Some((other, false)),
         _ => None,
+    }
+}
+
+// ============================================================================
+// Null validation (issue #18)
+// ============================================================================
+//
+// Every non-union Avro type is non-nullable, but Arrow nullability is no guide
+// to it: `schema::translate` marks every child of a nullable record and every
+// list item nullable, and callers may declare any column nullable. So before
+// encoding, walk the schema and the arrays together and fail if any slot the
+// writers will actually *write* is null under a non-nullable type.
+//
+// "Will be written" matters. The children of a null nullable record, and the
+// branches a sparse union row did not select, legitimately hold nulls; the
+// writers never touch them. So the walk carries a `written` mask, the set of
+// slots of the current array that get encoded (`None` = all of them):
+//
+//   * nullable union ["null", T]: T's children are written only where the
+//     value itself is valid (`written AND validity`);
+//   * N-variant union: branch i is written where `type_id == i`;
+//   * array / map: an element is written when its parent row is, expanded
+//     through the offsets.
+//
+// All of this is word-at-a-time bitmap work, done once per chunk. The per-row
+// writers are untouched, and a batch with no nulls anywhere is cleared by
+// `has_nulls_deep` before any mask is built.
+
+/// First written null found by the walk: the slot index *at the top level*
+/// (list/map levels map element indices back to their parent row on the way
+/// up) and the Avro path of the field, e.g. `quote.price`, `tags[]` (array
+/// item), `attrs{}` (map value), `u<int>` (union branch).
+#[derive(Debug)]
+struct NullViolation {
+    index: usize,
+    path: String,
+}
+
+impl NullViolation {
+    /// Map an element index of a list/map's child array to the row that owns
+    /// it. Error path only.
+    fn into_parent_row(mut self, offsets: &[i32]) -> Self {
+        let idx = self.index;
+        self.index = offsets.partition_point(|&o| o as usize <= idx) - 1;
+        self
+    }
+}
+
+type NullCheck = std::result::Result<(), NullViolation>;
+
+/// The null check runs after `build_record_encoder`, which has already
+/// downcast every array it visits and bailed on a mismatch.
+const VERIFIED: &str = "array type verified by build_record_encoder";
+
+fn check_record_nulls(
+    rs: &RecordSchema,
+    sa: &StructArray,
+    written: Option<&BooleanBuffer>,
+    path: &str,
+) -> NullCheck {
+    for field in &rs.fields {
+        // Columns are matched by name, as in `build_record_encoder`, which has
+        // already rejected missing ones.
+        let Some(column) = sa.column_by_name(&field.name) else {
+            continue;
+        };
+        let field_path = if path.is_empty() {
+            field.name.clone()
+        } else {
+            format!("{path}.{}", field.name)
+        };
+        check_field_nulls(&field.schema, column, written, &field_path)?;
+    }
+    Ok(())
+}
+
+fn check_field_nulls(
+    schema: &AvroSchema,
+    array: &ArrayRef,
+    written: Option<&BooleanBuffer>,
+    path: &str,
+) -> NullCheck {
+    if !has_nulls_deep(array.as_ref()) {
+        return Ok(());
+    }
+    match schema {
+        AvroSchema::Null => Ok(()),
+        AvroSchema::Union(u) => match split_null_union(u) {
+            // ["null", T]: a null here is fine; T's insides are written only
+            // where the value is present.
+            Some((inner, _)) => {
+                let present = and_valid(written, array.nulls());
+                check_children_nulls(inner, array, present.as_ref(), path)
+            }
+            None => {
+                let ua = array.as_any().downcast_ref::<UnionArray>().expect(VERIFIED);
+                let type_ids = ua.type_ids();
+                for (i, variant) in u.variants().iter().enumerate() {
+                    let selected = BooleanBuffer::collect_bool(ua.len(), |r| {
+                        type_ids[r] == i as i8 && written.is_none_or(|w| w.value(r))
+                    });
+                    let branch_path = format!("{path}<{}>", branch_label(variant));
+                    check_field_nulls(variant, ua.child(i as i8), Some(&selected), &branch_path)?;
+                }
+                Ok(())
+            }
+        },
+        // Any other type is non-nullable: no written slot may be null.
+        _ => {
+            if let Some(index) = first_written_null(array.nulls(), written) {
+                return Err(NullViolation {
+                    index,
+                    path: path.to_owned(),
+                });
+            }
+            check_children_nulls(schema, array, written, path)
+        }
+    }
+}
+
+/// Recurse into the parts of a value that is known to be present wherever it
+/// is written.
+fn check_children_nulls(
+    schema: &AvroSchema,
+    array: &ArrayRef,
+    written: Option<&BooleanBuffer>,
+    path: &str,
+) -> NullCheck {
+    match schema {
+        AvroSchema::Record(rs) => {
+            let sa = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .expect(VERIFIED);
+            check_record_nulls(rs, sa, written, path)
+        }
+        AvroSchema::Array(a) => {
+            let la = array.as_any().downcast_ref::<ListArray>().expect(VERIFIED);
+            let offsets = la.value_offsets();
+            let items = expand_to_elements(offsets, la.values().len(), written);
+            check_field_nulls(&a.items, la.values(), Some(&items), &format!("{path}[]"))
+                .map_err(|v| v.into_parent_row(offsets))
+        }
+        AvroSchema::Map(m) => {
+            let ma = array.as_any().downcast_ref::<MapArray>().expect(VERIFIED);
+            let offsets = ma.value_offsets();
+            let values = expand_to_elements(offsets, ma.values().len(), written);
+            check_field_nulls(&m.types, ma.values(), Some(&values), &format!("{path}{{}}"))
+                .map_err(|v| v.into_parent_row(offsets))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Does `array`, or any array nested in it, contain a null? Cheap: reads
+/// cached null counts only.
+fn has_nulls_deep(array: &dyn Array) -> bool {
+    if array.null_count() > 0 {
+        return true;
+    }
+    match array.data_type() {
+        DataType::Struct(_) => array
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .is_some_and(|sa| sa.columns().iter().any(|c| has_nulls_deep(c.as_ref()))),
+        DataType::List(_) => array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .is_some_and(|la| has_nulls_deep(la.values().as_ref())),
+        DataType::Map(..) => array
+            .as_any()
+            .downcast_ref::<MapArray>()
+            .is_some_and(|ma| has_nulls_deep(ma.values().as_ref())),
+        DataType::Union(fields, _) => {
+            array
+                .as_any()
+                .downcast_ref::<UnionArray>()
+                .is_some_and(|ua| {
+                    fields
+                        .iter()
+                        .any(|(id, _)| has_nulls_deep(ua.child(id).as_ref()))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// First slot that is both written and null.
+fn first_written_null(
+    nulls: Option<&NullBuffer>,
+    written: Option<&BooleanBuffer>,
+) -> Option<usize> {
+    let nulls = nulls.filter(|n| n.null_count() > 0)?;
+    let is_null = !nulls.inner();
+    match written {
+        None => is_null.set_indices().next(),
+        Some(w) => (w & &is_null).set_indices().next(),
+    }
+}
+
+/// `written AND validity`, keeping `None` for "every slot".
+fn and_valid(written: Option<&BooleanBuffer>, nulls: Option<&NullBuffer>) -> Option<BooleanBuffer> {
+    match (written, nulls) {
+        (None, None) => None,
+        (Some(w), None) => Some(w.clone()),
+        (None, Some(n)) => Some(n.inner().clone()),
+        (Some(w), Some(n)) => Some(w & n.inner()),
+    }
+}
+
+/// Per-row `written` mask → per-element mask over a list/map's child array.
+/// Offsets of a sliced array need not start at 0 and the child array is not
+/// sliced, so slots outside `offsets[0]..offsets[len]` are marked unwritten.
+fn expand_to_elements(
+    offsets: &[i32],
+    child_len: usize,
+    written: Option<&BooleanBuffer>,
+) -> BooleanBuffer {
+    let mut mask = arrow::array::BooleanBufferBuilder::new(child_len);
+    mask.append_n(offsets[0] as usize, false);
+    for (row, pair) in offsets.windows(2).enumerate() {
+        let len = (pair[1] - pair[0]) as usize;
+        mask.append_n(len, written.is_none_or(|w| w.value(row)));
+    }
+    mask.append_n(child_len - mask.len(), false);
+    mask.finish()
+}
+
+/// Short name for a union branch in error paths: the type name for named
+/// types (`Quote`), the lowercase kind otherwise (`int`, `string`, `array`).
+fn branch_label(schema: &AvroSchema) -> String {
+    match schema.name() {
+        Some(name) => name.name().to_owned(),
+        None => format!("{:?}", SchemaKind::from(schema)).to_lowercase(),
     }
 }
 
@@ -857,5 +1112,394 @@ mod tests {
                 r.into()
             },
         );
+    }
+    /// Issue #18: a null under a non-nullable Avro type must be an error that
+    /// names the field and batch row, never a silently written default.
+    mod non_nullable_nulls {
+        use crate::serialize::serialize_record_batch;
+        use apache_avro::Schema as AvroSchema;
+        use arrow::array::{
+            Array, ArrayRef, Float64Array, Int32Array, Int64Array, ListArray, MapArray,
+            RecordBatch, StringArray, StructArray, UnionArray,
+        };
+        use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Fields, UnionFields};
+        use std::sync::Arc;
+
+        const QUOTE: &str = r#"{"type":"record","name":"Quote","fields":[
+            {"name":"price","type":"double"},{"name":"size","type":"long"}]}"#;
+
+        /// Every Arrow column is declared nullable (as pyarrow does by
+        /// default), so Arrow's own validation lets all of these nulls through.
+        fn serialize(
+            fields_json: &str,
+            cols: Vec<(&str, ArrayRef)>,
+            num_chunks: usize,
+        ) -> anyhow::Result<Vec<arrow::array::GenericBinaryArray<i32>>> {
+            let schema = AvroSchema::parse_str(&format!(
+                r#"{{"type":"record","name":"R","fields":[{fields_json}]}}"#
+            ))
+            .unwrap();
+            let rb = RecordBatch::try_from_iter(cols).unwrap();
+            serialize_record_batch(rb, Arc::new(schema), num_chunks)
+        }
+
+        fn serialize_err(fields_json: &str, cols: Vec<(&str, ArrayRef)>) -> String {
+            match serialize(fields_json, cols, 1) {
+                Ok(_) => panic!("expected an error, but serialization succeeded"),
+                Err(e) => e.to_string(),
+            }
+        }
+
+        fn quote(
+            price: Vec<Option<f64>>,
+            size: Vec<Option<i64>>,
+            nulls: Option<NullBuffer>,
+        ) -> ArrayRef {
+            Arc::new(StructArray::new(
+                Fields::from(vec![
+                    Field::new("price", DataType::Float64, true),
+                    Field::new("size", DataType::Int64, true),
+                ]),
+                vec![
+                    Arc::new(Float64Array::from(price)) as ArrayRef,
+                    Arc::new(Int64Array::from(size)) as ArrayRef,
+                ],
+                nulls,
+            ))
+        }
+
+        fn int_list(
+            offsets: Vec<i32>,
+            items: Vec<Option<i32>>,
+            nulls: Option<NullBuffer>,
+        ) -> ArrayRef {
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("item", DataType::Int32, true)),
+                OffsetBuffer::new(offsets.into()),
+                Arc::new(Int32Array::from(items)),
+                nulls,
+            ))
+        }
+
+        #[test]
+        fn null_inside_present_nullable_record_is_rejected() {
+            // The exact case from the issue: `quote` is present, `price` is null.
+            let err = serialize_err(
+                &format!(r#"{{"name":"quote","type":["null",{QUOTE}]}}"#),
+                vec![("quote", quote(vec![None], vec![Some(5)], None))],
+            );
+            assert!(err.contains("row 0"), "{err}");
+            assert!(err.contains("'quote.price'"), "{err}");
+        }
+
+        #[test]
+        fn null_array_item_is_rejected() {
+            // The other case from the issue: tags = [1, None].
+            let err = serialize_err(
+                r#"{"name":"tags","type":{"type":"array","items":"int"}}"#,
+                vec![("tags", int_list(vec![0, 2], vec![Some(1), None], None))],
+            );
+            assert!(err.contains("'tags[]'"), "{err}");
+        }
+
+        #[test]
+        fn null_top_level_column_is_rejected() {
+            let err = serialize_err(
+                r#"{"name":"id","type":"string"}"#,
+                vec![(
+                    "id",
+                    Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+                )],
+            );
+            assert!(err.contains("row 1"), "{err}");
+            assert!(err.contains("'id'"), "{err}");
+        }
+
+        #[test]
+        fn null_non_nullable_record_is_rejected() {
+            // Previously the struct's null bit was ignored and its leftover
+            // child values (9.0, 5) were written as if the record were real.
+            let err = serialize_err(
+                &format!(r#"{{"name":"quote","type":{QUOTE}}}"#),
+                vec![(
+                    "quote",
+                    quote(
+                        vec![Some(9.0)],
+                        vec![Some(5)],
+                        Some(NullBuffer::from(vec![false])),
+                    ),
+                )],
+            );
+            assert!(err.contains("'quote'"), "{err}");
+        }
+
+        #[test]
+        fn null_non_nullable_array_is_rejected() {
+            // Previously written as an empty array.
+            let err = serialize_err(
+                r#"{"name":"tags","type":{"type":"array","items":"int"}}"#,
+                vec![(
+                    "tags",
+                    int_list(vec![0, 0], vec![], Some(NullBuffer::from(vec![false]))),
+                )],
+            );
+            assert!(err.contains("'tags'"), "{err}");
+        }
+
+        #[test]
+        fn null_map_value_is_rejected() {
+            let entries = StructArray::new(
+                Fields::from(vec![
+                    Field::new("keys", DataType::Utf8, false),
+                    Field::new("values", DataType::Int64, true),
+                ]),
+                vec![
+                    Arc::new(StringArray::from(vec!["k"])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![None])) as ArrayRef,
+                ],
+                None,
+            );
+            let map: ArrayRef = Arc::new(MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0, 1].into()),
+                entries,
+                None,
+                false,
+            ));
+            let err = serialize_err(
+                r#"{"name":"attrs","type":{"type":"map","values":"long"}}"#,
+                vec![("attrs", map)],
+            );
+            assert!(err.contains("'attrs{}'"), "{err}");
+        }
+
+        #[test]
+        fn null_enum_is_rejected_by_name() {
+            // Used to fail only by accident ("enum symbol '' not in schema").
+            let err = serialize_err(
+                r#"{"name":"side","type":{"type":"enum","name":"Side","symbols":["BUY","SELL"]}}"#,
+                vec![(
+                    "side",
+                    Arc::new(StringArray::from(vec![Some("BUY"), None])) as ArrayRef,
+                )],
+            );
+            assert!(err.contains("row 1"), "{err}");
+            assert!(err.contains("'side'"), "{err}");
+        }
+
+        fn string_int_union(
+            type_ids: Vec<i8>,
+            strs: Vec<Option<&str>>,
+            ints: Vec<Option<i32>>,
+        ) -> ArrayRef {
+            let fields = UnionFields::try_new(
+                vec![0, 1],
+                vec![
+                    Field::new("string", DataType::Utf8, true),
+                    Field::new("int", DataType::Int32, true),
+                ],
+            )
+            .unwrap();
+            Arc::new(
+                UnionArray::try_new(
+                    fields,
+                    ScalarBuffer::from(type_ids),
+                    None,
+                    vec![
+                        Arc::new(StringArray::from(strs)) as ArrayRef,
+                        Arc::new(Int32Array::from(ints)) as ArrayRef,
+                    ],
+                )
+                .unwrap(),
+            )
+        }
+
+        #[test]
+        fn null_in_selected_union_branch_is_rejected() {
+            // Row 0 selects "x" (the int child's null there is unselected and
+            // fine); row 1 selects the int branch, whose value is null.
+            let err = serialize_err(
+                r#"{"name":"u","type":["string","int"]}"#,
+                vec![(
+                    "u",
+                    string_int_union(vec![0, 1], vec![Some("x"), None], vec![None, None]),
+                )],
+            );
+            assert!(err.contains("row 1"), "{err}");
+            assert!(err.contains("'u<int>'"), "{err}");
+        }
+
+        #[test]
+        fn null_in_selected_union_branch_in_later_chunk_is_rejected() {
+            // Sparse union children are sliced with the union; the masks must
+            // line up with each chunk's rows.
+            let err = serialize(
+                r#"{"name":"u","type":["string","int"]}"#,
+                vec![(
+                    "u",
+                    string_int_union(
+                        vec![0, 1, 1, 0, 1],
+                        vec![Some("a"), None, None, Some("d"), None],
+                        vec![None, Some(1), Some(2), None, None],
+                    ),
+                )],
+                2,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.starts_with("row 4: "), "{err}");
+            assert!(err.contains("'u<int>'"), "{err}");
+        }
+
+        #[test]
+        fn nulls_in_unselected_union_branches_are_accepted() {
+            let out = serialize(
+                r#"{"name":"u","type":["string","int"]}"#,
+                vec![(
+                    "u",
+                    string_int_union(vec![0, 1], vec![Some("x"), None], vec![None, Some(7)]),
+                )],
+                1,
+            );
+            assert!(out.is_ok(), "{:?}", out.err());
+        }
+
+        #[test]
+        fn nulls_under_a_null_nullable_record_are_accepted() {
+            // The children of a null record legitimately hold nulls and are
+            // never written; this must keep working (why the check is per row
+            // rather than `null_count() > 0`).
+            let schema_json = format!(r#"{{"name":"quote","type":["null",{QUOTE}]}}"#);
+            let col = quote(
+                vec![None, Some(1.5)],
+                vec![None, Some(2)],
+                Some(NullBuffer::from(vec![false, true])),
+            );
+            let out = serialize(&schema_json, vec![("quote", col)], 1).unwrap();
+            let schema = AvroSchema::parse_str(&format!(
+                r#"{{"type":"record","name":"R","fields":[{schema_json}]}}"#
+            ))
+            .unwrap();
+            let rows: Vec<&[u8]> = (0..out[0].len()).map(|i| out[0].value(i)).collect();
+            let back = crate::deserialize::per_datum_deserialize(&rows, &schema).unwrap();
+            let q = back
+                .column(0)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            assert!(q.is_null(0));
+            assert!(q.is_valid(1));
+        }
+
+        #[test]
+        fn error_reports_batch_row_across_chunks() {
+            // Null in the 2nd chunk: the row must be the batch-level index (3),
+            // not the index within the chunk (1).
+            let ids = StringArray::from(vec![Some("a"), Some("b"), Some("c"), None]);
+            let err = serialize(
+                r#"{"name":"id","type":"string"}"#,
+                vec![("id", Arc::new(ids) as ArrayRef)],
+                2,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.starts_with("row 3: "), "{err}");
+        }
+
+        #[test]
+        fn null_list_item_in_later_chunk_reports_owning_row() {
+            // Rows: [1], [2], [3], [4, None]. With 2 chunks the second chunk's
+            // list offsets start at 2, not 0, and its child array is unsliced.
+            let err = serialize(
+                r#"{"name":"tags","type":{"type":"array","items":"int"}}"#,
+                vec![(
+                    "tags",
+                    int_list(
+                        vec![0, 1, 2, 3, 5],
+                        vec![Some(1), Some(2), Some(3), Some(4), None],
+                        None,
+                    ),
+                )],
+                2,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.starts_with("row 3: "), "{err}");
+            assert!(err.contains("'tags[]'"), "{err}");
+        }
+
+        #[test]
+        fn null_items_inside_a_null_nullable_list_are_accepted() {
+            // Row 0's list is null but its (legal, unusual) offset range
+            // still covers a null item; that item is never written.
+            let out = serialize(
+                r#"{"name":"tags","type":["null",{"type":"array","items":"int"}]}"#,
+                vec![(
+                    "tags",
+                    int_list(
+                        vec![0, 1, 2],
+                        vec![None, Some(2)],
+                        Some(NullBuffer::from(vec![false, true])),
+                    ),
+                )],
+                1,
+            );
+            assert!(out.is_ok(), "{:?}", out.err());
+        }
+
+        /// `quote: ["null", {legs: array<{qty: long}>}]` with one leg per row.
+        fn quote_with_legs(qty: Vec<Option<i64>>, quote_valid: Vec<bool>) -> ArrayRef {
+            let n = qty.len() as i32;
+            let leg_fields = Fields::from(vec![Field::new("qty", DataType::Int64, true)]);
+            let legs_items = StructArray::new(
+                leg_fields.clone(),
+                vec![Arc::new(Int64Array::from(qty)) as ArrayRef],
+                None,
+            );
+            let legs = ListArray::new(
+                Arc::new(Field::new("item", DataType::Struct(leg_fields), true)),
+                OffsetBuffer::new((0..=n).collect::<Vec<i32>>().into()),
+                Arc::new(legs_items),
+                None,
+            );
+            Arc::new(StructArray::new(
+                Fields::from(vec![Field::new("legs", legs.data_type().clone(), true)]),
+                vec![Arc::new(legs) as ArrayRef],
+                Some(NullBuffer::from(quote_valid)),
+            ))
+        }
+
+        const LEGS_FIELD: &str = r#"{"name":"quote","type":["null",{"type":"record","name":"Q",
+            "fields":[{"name":"legs","type":{"type":"array","items":{"type":"record",
+            "name":"Leg","fields":[{"name":"qty","type":"long"}]}}}]}]}"#;
+
+        #[test]
+        fn deep_null_under_present_record_is_rejected_with_full_path() {
+            // Row 0: quote is null (its null qty is fine). Row 1: quote is
+            // present and its leg's qty is null.
+            let err = serialize_err(
+                LEGS_FIELD,
+                vec![(
+                    "quote",
+                    quote_with_legs(vec![None, None], vec![false, true]),
+                )],
+            );
+            assert!(err.starts_with("row 1: "), "{err}");
+            assert!(err.contains("'quote.legs[].qty'"), "{err}");
+        }
+
+        #[test]
+        fn deep_nulls_under_null_record_are_accepted() {
+            let out = serialize(
+                LEGS_FIELD,
+                vec![(
+                    "quote",
+                    quote_with_legs(vec![None, Some(3)], vec![false, true]),
+                )],
+                1,
+            );
+            assert!(out.is_ok(), "{:?}", out.err());
+        }
     }
 }

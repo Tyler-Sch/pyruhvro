@@ -17,14 +17,17 @@ fn clamp_chunks(num_chunks: usize, data_len: usize) -> usize {
     num_chunks.max(1).min(data_len.max(1))
 }
 
-fn slice_struct(arr: &ArrayRef, num_chunks: usize) -> Vec<ArrayRef> {
+/// Splits `arr` into `num_chunks` slices, each paired with the index of its
+/// first row in `arr` (used to report batch-level row numbers in errors).
+fn slice_struct(arr: &ArrayRef, num_chunks: usize) -> Vec<(usize, ArrayRef)> {
     let chunk_size = arr.len() / num_chunks;
     (0..num_chunks)
         .map(|i| {
+            let start = i * chunk_size;
             if i == num_chunks - 1 {
-                arr.slice(i * chunk_size, arr.len() - (i * chunk_size))
+                (start, arr.slice(start, arr.len() - start))
             } else {
-                arr.slice(i * chunk_size, chunk_size)
+                (start, arr.slice(start, chunk_size))
             }
         })
         .collect()
@@ -55,12 +58,12 @@ pub fn serialize_record_batch(
     crate::runtime().block_on(async {
         let handles: Vec<_> = slices
             .into_iter()
-            .map(|x| {
+            .map(|(row_offset, x)| {
                 let schema = Arc::clone(&schema);
                 let resolved = Arc::clone(&resolved);
                 task::spawn_blocking(move || {
                     if use_fast {
-                        crate::fast_encode::serialize_chunk(&resolved, &x)
+                        crate::fast_encode::serialize_chunk(&resolved, &x, row_offset)
                     } else {
                         serialization_containers::serialize(&schema, &resolved, &x)
                     }
@@ -95,12 +98,12 @@ pub fn serialize_record_batch_spawn(
     crate::runtime().block_on(async {
         let handles: Vec<_> = slices
             .into_iter()
-            .map(|x| {
+            .map(|(row_offset, x)| {
                 let schema = Arc::clone(&schema);
                 let resolved = Arc::clone(&resolved);
                 tokio::spawn(async move {
                     if use_fast {
-                        crate::fast_encode::serialize_chunk(&resolved, &x)
+                        crate::fast_encode::serialize_chunk(&resolved, &x, row_offset)
                     } else {
                         serialization_containers::serialize(&schema, &resolved, &x)
                     }
